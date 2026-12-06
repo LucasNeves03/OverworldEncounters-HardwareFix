@@ -911,6 +911,41 @@ static u32 FactoryDtorHook(void *fac) {
 static u32 g_hookedBase = 0;
 static Mutex g_hookMutex;
 static Hook g_hkDispose;
+// HW4: block the watcher across the entire RO disposal and while the old
+// import stub still points at the departing image. Protected by g_hookMutex.
+static bool g_fieldDisposing = false;
+static u32 g_retiredStub = 0;
+
+// CRO text was executable and read-only before HW2/HW3 made it writable.
+// QueryMemory on this hardware reports only the read/write bits (1 or 3).
+// Restore the executable, non-writable protection before RO unmaps the CRO.
+static bool RestoreFieldHookPages(u32 fr) {
+    Handle process = 0;
+    u32 pid = 0;
+    Result r = svcGetProcessId(&pid, CUR_PROCESS_HANDLE);
+    if (R_SUCCEEDED(r)) r = svcOpenProcess(&process, pid);
+    if (R_FAILED(r)) {
+        Log("HW4: restore open process failed %08lX", (u32)r);
+        return false;
+    }
+    const u32 offsets[] = { O->FR_EncountCheck, O->FR_EventCheckFrame, O->FR_TMF_Destructor };
+    bool ok = true;
+    for (u32 offset : offsets) {
+        const u32 page = (fr + offset) & ~0xFFFu;
+        const Result protect = svcControlProcessMemory(process, page, 0, 0x1000, MEMOP_PROT,
+                                         MEMPERM_READ | MEMPERM_EXECUTE);
+        MemInfo info = {};
+        PageInfo pageInfo = {};
+        const Result query = svcQueryMemory(&info, &pageInfo, page);
+        const bool restored = R_SUCCEEDED(protect) && R_SUCCEEDED(query) &&
+            (info.perm & MEMPERM_READ) && !(info.perm & MEMPERM_WRITE);
+        Log("HW4: restore page %08lX protect=%08lX query=%08lX perm=%lX ok=%d",
+            page, (u32)protect, (u32)query, (u32)info.perm, restored);
+        if (!restored) ok = false;
+    }
+    svcCloseHandle(process);
+    return ok;
+}
 
 // Removes our FieldRo hooks while FieldRo is still mapped (called right before RO unloads it).
 static void UnhookFieldRo() {
@@ -924,12 +959,31 @@ static void UnhookFieldRo() {
 // The CTRPF hooks must be removed before that, otherwise disabling them later would write into
 // unmapped (or re-used) memory.
 static void DisposeModuleHook(void *self, void *module) {
+    bool field = false;
     {
         Lock lock(g_hookMutex);
-        u32 m = (u32)module;
-        if (g_hookedBase && m == g_hookedBase) UnhookFieldRo();   // Module* == CRO image base
+        const u32 m = (u32)module;
+        if (g_hookedBase && m == g_hookedBase) {
+            field = true;
+            g_fieldDisposing = true;
+            g_retiredStub = *(volatile u32 *)O->Static_FieldRoStubWord;
+            Log("HW4: FieldRo dispose begin %08lX stub=%08lX", m, g_retiredStub);
+            UnhookFieldRo();
+            const bool restored = RestoreFieldHookPages(m);
+            g_encSelf = nullptr;
+            g_curTable = -1;
+            g_curTableFrame = 0;
+            Log("HW4: calling original FieldRo dispose (restored=%d)", restored);
+        }
     }
+    // Do not hold the mutex while the game calls RO. The watcher instead sees
+    // g_fieldDisposing and returns without touching the departing module.
     HookContext::GetCurrent().OriginalFunction<void>(self, module);
+    if (field) {
+        Lock lock(g_hookMutex);
+        g_fieldDisposing = false;
+        Log("HW4: original FieldRo dispose returned");
+    }
 }
 
 // CRO executable pages can be RX on physical hardware. Grant write access
@@ -977,9 +1031,21 @@ static bool PrepareFieldHookPages(u32 fr) {
 
 static void InstallFieldRoHooks() {
     Lock lock(g_hookMutex);
+    if (g_fieldDisposing) return;
+    if (g_retiredStub) {
+        const u32 stub = *(volatile u32 *)O->Static_FieldRoStubWord;
+        if (stub == g_retiredStub) return;
+        // Refresh FieldRoBase's cached target even if the next field reuses
+        // the old address, by observing the intervening unlinked stub now.
+        Owe::FieldRoBase();
+        g_retiredStub = 0;
+        Log("HW4: FieldRo import changed; watcher rearmed");
+    }
     u32 fr = Owe::FieldRoBase();
     if (fr == g_hookedBase) return;
-    if (g_hookedBase) UnhookFieldRo();   // moved while still mapped (should not happen)
+    // Never disable hooks at an old address when disposal was not observed.
+    // It may already be unmapped. Stop attempting installs in that case.
+    if (g_hookedBase) return;
     static u32 lastAttemptBase = 0;
     static u64 lastAttemptTick = 0;
     if (!fr) { lastAttemptBase = 0; return; }
@@ -988,7 +1054,7 @@ static void InstallFieldRoHooks() {
     lastAttemptBase = fr;
     lastAttemptTick = now;
     if (!PrepareFieldHookPages(fr)) return;
-    Log("FieldRo hardware test 3: enabling hooks at %08lX", fr);
+    Log("FieldRo hardware test 4: enabling hooks at %08lX", fr);
     g_hkCheck = Hook(); g_hkFrame = Hook(); g_hkFacDtor = Hook();
     g_hkCheck.InitializeForMitm(fr + O->FR_EncountCheck, (u32)EncountCheckHook);
     g_hkFrame.InitializeForMitm(fr + O->FR_EventCheckFrame, (u32)FrameHook);
