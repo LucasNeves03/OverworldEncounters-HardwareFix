@@ -969,13 +969,26 @@ static bool PrepareFieldHookPages(u32 fr) {
         u32 page = (fr + offset) & ~0xFFFu;
         MemInfo info = {};
         PageInfo pageInfo = {};
-        r = svcQueryMemory(&info, &pageInfo, page);
-        if (R_SUCCEEDED(r) && !(info.perm & MEMPERM_WRITE))
-            r = svcControlProcessMemory(process, page, 0, 0x1000, MEMOP_PROT,
+        // Hardware test 2: always request RWX explicitly, even when QueryMemory
+        // reports RW. The old guard skipped the request in that case, and its
+        // execute-bit test prevented any FieldRo hooks from being installed.
+        const Result before = svcQueryMemory(&info, &pageInfo, page);
+        const u32 beforePerm = info.perm;
+        const u32 beforeState = info.state;
+        if (R_FAILED(before) || !(beforePerm & MEMPERM_READ)) {
+            Log("FieldRo page %08lX initial query=%08lX perm=%lX state=%lX", page,
+                (u32)before, beforePerm, beforeState);
+            ok = false; break;
+        }
+        const Result protect = svcControlProcessMemory(process, page, 0, 0x1000, MEMOP_PROT,
                                          MEMPERM_READ | MEMPERM_WRITE | MEMPERM_EXECUTE);
-        if (R_SUCCEEDED(r)) r = svcQueryMemory(&info, &pageInfo, page);
-        bool writable = R_SUCCEEDED(r) && (info.perm & MEMPERM_WRITE) && (info.perm & MEMPERM_EXECUTE);
-        Log("FieldRo page %08lX result=%08lX perm=%lX ok=%d", page, (u32)r, (u32)info.perm, writable);
+        const Result after = svcQueryMemory(&info, &pageInfo, page);
+        // A successful explicit RWX request plus reported RW is sufficient for
+        // this diagnostic build. QueryMemory is not a direct MMU inspection.
+        const bool writable = R_SUCCEEDED(protect) && R_SUCCEEDED(after) &&
+            (info.perm & (MEMPERM_READ | MEMPERM_WRITE)) == (MEMPERM_READ | MEMPERM_WRITE);
+        Log("FieldRo page %08lX before=%lX state=%lX protect=%08lX query=%08lX after=%lX ok=%d",
+            page, beforePerm, beforeState, (u32)protect, (u32)after, (u32)info.perm, writable);
         if (!writable) { ok = false; break; }
     }
     svcCloseHandle(process);
@@ -987,13 +1000,25 @@ static void InstallFieldRoHooks() {
     u32 fr = Owe::FieldRoBase();
     if (fr == g_hookedBase) return;
     if (g_hookedBase) UnhookFieldRo();   // moved while still mapped (should not happen)
-    if (!fr) return;
+    static u32 lastAttemptBase = 0;
+    static u64 lastAttemptTick = 0;
+    if (!fr) { lastAttemptBase = 0; return; }
+    const u64 now = svcGetSystemTick();
+    if (fr == lastAttemptBase && now - lastAttemptTick < 268111856ULL) return;
+    lastAttemptBase = fr;
+    lastAttemptTick = now;
     if (!PrepareFieldHookPages(fr)) return;
+    Log("FieldRo hardware test 2: enabling hooks at %08lX", fr);
     g_hkCheck = Hook(); g_hkFrame = Hook(); g_hkFacDtor = Hook();
     g_hkCheck.InitializeForMitm(fr + O->FR_EncountCheck, (u32)EncountCheckHook);
     g_hkFrame.InitializeForMitm(fr + O->FR_EventCheckFrame, (u32)FrameHook);
     g_hkFacDtor.InitializeForMitm(fr + O->FR_TMF_Destructor, (u32)FactoryDtorHook);
-    HookResult a = g_hkCheck.Enable(), b = g_hkFrame.Enable(), c = g_hkFacDtor.Enable();
+    Log("FieldRo enabling encounter hook");
+    HookResult a = g_hkCheck.Enable();
+    Log("FieldRo encounter hook=%d; enabling frame hook", (int)a);
+    HookResult b = g_hkFrame.Enable();
+    Log("FieldRo frame hook=%d; enabling destructor hook", (int)b);
+    HookResult c = g_hkFacDtor.Enable();
     Log("FieldRo at %08lX hooks check=%d frame=%d dtor=%d", fr, (int)a, (int)b, (int)c);
     g_hookedBase = fr;
     g_fieldGen++;
