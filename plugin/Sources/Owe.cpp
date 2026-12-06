@@ -179,61 +179,33 @@ static void *OwnHeap();
 static void ResetAllNoFree() {        // FieldRo / field heap went away (battle, map change...)
     for (auto &s : g_spawns) s = Spawn();
     g_heap = nullptr; g_factory = nullptr; g_facState = 0;
-    ResetOwnHeap();                   // drop our heap (its contents belonged to the old factory)
+    ResetOwnHeap();                   // reset local bookkeeping; field heap is game-owned
 }
 
-// Heap for our models.
-//  * The game's own free field heap (heap id 11, ~4.5 MB) is too small for 2-3 battle models.
-//  * The plugin's memory block cannot be used: model textures / vertex buffers must be GPU-visible.
-// So we allocate extra LINEAR (FCRAM) memory for the process with svcControlMemory and build a
-// gfl2 heap inside it with code.bin 0x1052E8 (what gfl2::heap::Manager::CreateHeap does after
-// allocating from a parent).  nngxGetPhysicalAddr is hooked so the GPU can address it.
-static u32 g_heapBufAddr = 0, g_heapBufSize = 0;
-static int g_modelsFit = 3;           // models that fit into our heap (set at factory init)
-static void *g_ownHeap = nullptr;
+// Hardware test 3: borrow the game's existing field heap (id 11), rather than
+// creating a standalone gfl2 heap in a raw linear allocation. The upstream
+// DESIGN.md reports that this path works for one large Pokemon.
+// This heap is owned by the game. Never delete or free it ourselves.
+static u32 g_heapBufAddr = 0, g_heapBufSize = 0; // unused by this test; PhysAddrHook passthrough
+static int g_modelsFit = 1;
 static u32 g_idleFrames = 0;
 
-static bool AllocLinear() {
-    // One block for systemHeap + N Pokemon of perModelHeap (3.25 MB, the game's own size for
-    // these models): 5, 4, 3, 2 or 1 Pokemon. Old 3DS mode usually only has ~4.25 MB free (1).
-    static const u32 sizes[] = {0x1090000, 0xDA0000, 0xAA0000, 0x770000, 0x3D0000};
-    Log("linear memory free: %lX", (u32)osGetMemRegionFree(MEMREGION_APPLICATION));
-    for (u32 sz : sizes) {
-        u32 out = 0;
-        Result r = svcControlMemory(&out, 0, 0, sz, (MemOp)(MEMOP_ALLOC | MEMOP_LINEAR_FLAG), (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
-        Log("linear alloc %X -> res %08lX addr %08lX", sz, (u32)r, out);
-        if (R_SUCCEEDED(r) && out) { g_heapBufAddr = out; g_heapBufSize = sz; return true; }
-    }
-    return false;
-}
-
-// The field (and with it the model factory) is destroyed by battles / map changes without our
-// models being released, so the old heap still holds their memory: delete it and start fresh.
 static void ResetOwnHeap() {
-    if (g_ownHeap) {
-        Call<void>(O->Heap_DeleteHeap, g_ownHeap);
-        g_ownHeap = nullptr;
-    }
-    // Give the linear memory back to the system while no Pokemon are out (battles, menus, other
-    // areas); it is allocated again on the next spawn.
-    if (g_heapBufAddr) {
-        u32 out = 0;
-        Result r = svcControlMemory(&out, g_heapBufAddr, 0, g_heapBufSize, MEMOP_FREE, (MemPerm)0);
-        Log("linear block %08lX freed (%08lX)", g_heapBufAddr, (u32)r);
-        g_heapBufAddr = 0; g_heapBufSize = 0;
-    }
+    // No private allocation in this build. The factory releases its own
+    // allocations; the game's field owns the backing heap.
+    g_idleFrames = 0;
 }
 
 static void *OwnHeap() {
-    if (!g_ownHeap) {
-        // Extra LINEAR memory from the system.  The game only translates addresses inside its own
-        // device-memory block for the GPU (nngxGetPhysicalAddr), so that function is hooked to also
-        // translate our block (PhysAddrHook below).
-        if (!g_heapBufAddr && !AllocLinear()) return nullptr;
-        g_ownHeap = Call<void *>(O->Heap_CreateFromBuffer, (void *)g_heapBufAddr, -2, (int)g_heapBufSize, 0, 0, 0);
-        Log("own heap %08lX in linear block %08lX size %lX", (u32)g_ownHeap, g_heapBufAddr, g_heapBufSize);
-    }
-    return g_ownHeap;
+    void *heap = Call<void *>(O->Heap_GetHeapByHeapId, 11);
+    if (!heap) { Log("HW3: field heap 11 missing"); return nullptr; }
+    u32 *vt = *(u32 **)heap;
+    if (!vt || !vt[11]) { Log("HW3: field heap invalid vtable"); return nullptr; }
+    const u32 free = Call<u32>(vt[11], heap, 4);
+    const u32 need = (u32)g_cfg.systemHeap + (u32)g_cfg.perModelHeap + 0x20000u;
+    Log("HW3: borrowed field heap %08lX free=%lX need=%lX", (u32)heap, free, need);
+    if (free < need) { Log("HW3: not enough field heap for one model"); return nullptr; }
+    return heap;
 }
 
 static bool FactoryReady(u32 fr) {
@@ -251,14 +223,10 @@ static bool FactoryReady(u32 fr) {
         if (!g_factory) return false;
         g_heap = OwnHeap();
         if (!g_heap) { g_facState = -1; return false; }
-        // How many Pokemon fit in the memory we actually got (Old 3DS mode has much less free).
-        {
-            int fit = ((int)g_heapBufSize - g_cfg.systemHeap) / g_cfg.perModelHeap;
-            if (fit > kMaxSpawns) fit = kMaxSpawns;
-            g_modelsFit = fit;
-            if (g_cfg.maxModels < g_modelsFit) g_modelsFit = g_cfg.maxModels;
-            if (g_modelsFit < 1) { g_facState = -1; Log("not enough memory for even one model"); return false; }
-        }
+        // A single model is intentional for this hardware diagnostic.
+        g_modelsFit = 1;
+        g_idleFrames = 0;
+        Log("HW3: initializing factory with borrowed heap (one model)");
         Call<void>(fr + O->FR_TMF_Initialize, g_factory, g_heap, g_heap, g_modelsFit, 1);
         g_facState = 1;
         Log("factory %08lX heap %08lX init requested", (u32)g_factory, (u32)g_heap);
@@ -303,8 +271,9 @@ static bool FactoryTeardown(u32 fr, bool force = false) {
         if (!Call<bool>(fr + O->FR_TMF_IsTermDone, g_factory)) return false;
         Call<void>(fr + O->FR_TMF_TermFinal, g_factory);
         Log("factory released");
-        g_heap = nullptr; g_facState = 0;
-        ResetOwnHeap();            // start the next factory in a fresh heap (no fragmentation build-up)
+        g_heap = nullptr; g_factory = nullptr; g_facState = 0;
+        ResetOwnHeap();
+        Log("HW3: factory teardown complete; borrowed heap retained by game");
     }
     return true;
 }
@@ -596,7 +565,8 @@ static u32 PhysAddrHook(u32 va) {
 static u32 EncountCheckHook(void *self, u32 force, u32 idx, u32 attr) {
     g_encSelf = self;
     if (idx < 0x100) { g_curTable = (int)idx; g_curTableFrame = g_frame; g_dbg.lastTable = (int)idx; }
-    if (!g_cfg.enabled) return HookContext::GetCurrent().OriginalFunction<u32>(self, force, idx, attr);
+    if (!g_cfg.enabled || (!g_modeIcons && g_facState < 0))
+        return HookContext::GetCurrent().OriginalFunction<u32>(self, force, idx, attr);
     if (g_forcing) return HookContext::GetCurrent().OriginalFunction<u32>(self, 1u, idx, attr);
     return 0;   // random grass encounters are replaced by visible Pokemon
 }
@@ -744,11 +714,16 @@ static void Update(void *evCheck) {
     static u64 lastTick = 0;
     u64 now = svcGetSystemTick();
     bool resumed = lastTick && (now - lastTick) > 268111856ULL * 2;   // > 2 s since last field frame
-    if (resumed) Log("field resumed after %llu ms - releasing models", (now - lastTick) / 268111ULL);
+    // Slow first-time factory initialization can look like a pause. Do not
+    // immediately tear down a newly initialized empty factory in valid grass.
+    const bool startingInGrass = inGrass && g_curTable >= 0 && !active &&
+        (g_facState == 1 || g_facState == 2);
+    if (resumed) Log("HW3: field resumed after %llu ms (keep starting factory=%d)",
+        (now - lastTick) / 268111ULL, (int)startingInGrass);
     lastTick = now;
-    g_idleFrames = active ? 0 : g_idleFrames + 1;
+    g_idleFrames = (active || inGrass) ? 0 : g_idleFrames + 1;
     static bool releasing = false;
-    if (resumed || g_facState == 3 || (g_facState == 2 && !active && g_idleFrames > (u32)g_cfg.idleReleaseFrames) || releasing) {
+    if ((resumed && !startingInGrass) || g_facState == 3 || (g_facState == 2 && !active && g_idleFrames > (u32)g_cfg.idleReleaseFrames) || releasing) {
         releasing = !FactoryTeardown(fr);
         return;
     }
@@ -846,7 +821,11 @@ static void Update(void *evCheck) {
     bool wantScan = inGrass && g_curTable >= 0 && (g_frame - g_curTableFrame) < 30 * 60;
     if (g_cfg.debugForceSpawn) { wantScan = g_curTable >= 0; }
     if (!wantScan) return;
-    if (g_frame - g_gridFrame > 45) ScanPatch(root, px, py, pz);
+    if (g_frame - g_gridFrame > 45) {
+        if (g_cfg.verboseLog || g_patchCells == 0) Log("HW3: scanning grass tbl=%d", g_curTable);
+        ScanPatch(root, px, py, pz);
+        if (g_cfg.verboseLog || g_patchCells == 0) Log("HW3: scan done cells=%d", g_patchCells);
+    }
     g_dbg.patchCells = g_patchCells;
     // How many Pokemon this patch shows: small patches 1-2, larger ones 2-3 (re-rolled when the
     // player enters a different patch/table), capped by the memory budget (Config::maxModels).
@@ -873,6 +852,7 @@ static void Update(void *evCheck) {
             if (!RollFromTable(g_curTable, mon)) { snprintf(g_dbg.msg, sizeof(g_dbg.msg), "roll failed tbl %d", g_curTable); break; }
             if (!PickSpawnPoint(px, pz, x, y, z)) { snprintf(g_dbg.msg, sizeof(g_dbg.msg), "no spawn point"); break; }
             if (g_cfg.debugNearSpawn) { x = px + (&s - g_spawns) * 200.0f; z = pz - 150.0f; y = py; }
+            Log("HW3: creating spawn species=%d tbl=%d", mon.species, g_curTable);
             StartSpawn(s, mon, g_curTable, x, y, z);
             snprintf(g_dbg.msg, sizeof(g_dbg.msg), "spawned #%d lv%d%s", mon.species, mon.level, mon.shiny ? " *" : "");
             break;
@@ -1008,7 +988,7 @@ static void InstallFieldRoHooks() {
     lastAttemptBase = fr;
     lastAttemptTick = now;
     if (!PrepareFieldHookPages(fr)) return;
-    Log("FieldRo hardware test 2: enabling hooks at %08lX", fr);
+    Log("FieldRo hardware test 3: enabling hooks at %08lX", fr);
     g_hkCheck = Hook(); g_hkFrame = Hook(); g_hkFacDtor = Hook();
     g_hkCheck.InitializeForMitm(fr + O->FR_EncountCheck, (u32)EncountCheckHook);
     g_hkFrame.InitializeForMitm(fr + O->FR_EventCheckFrame, (u32)FrameHook);
